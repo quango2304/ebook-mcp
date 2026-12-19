@@ -1,0 +1,14 @@
+# For the telegram_agy bot on the same host: join its Docker network and publish no port.
+# Enable with this line in .env:  COMPOSE_FILE=docker-compose.yml:docker-compose.agy.yml
+# The bot then connects to http://ebook-mcp:8001/mcp
+services:
+  ebook-mcp:
+    ports: !reset []
+    environment:
+      PUBLIC_URL: http://ebook-mcp:8001  # download links must resolve from the bot's containers
+    networks: [agy]
+
+networks:
+  agy:
+    name: telegram_agy_default
+    external: true

@@ -44,8 +44,15 @@ Tests (offline): `.venv/bin/python -m unittest discover -s tests`
 docker compose up -d --build
 ```
 
-The port is published on `127.0.0.1` only, so the agent must run on the same host (not in another
-container). Point it at `http://127.0.0.1:8001/mcp`.
+The port is published on `127.0.0.1` only, so an agent running directly on the host connects to
+`http://127.0.0.1:8001/mcp`.
+
+An agent in another container cannot reach that. For the telegram_agy bot, add this to `.env` and run
+the same command; no port is published, and the bot uses `http://ebook-mcp:8001/mcp`:
+
+```
+COMPOSE_FILE=docker-compose.yml:docker-compose.agy.yml
+```
 
 `zlib` takes the password as a command-line argument when logging in, so other users on the same
 machine could see it in the process list during that moment.
