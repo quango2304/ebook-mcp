@@ -1,137 +1,143 @@
+"""MCP over streamable HTTP, plus /download/<token> and /health."""
 from __future__ import annotations
 
+import asyncio
+import hmac
 import logging
+import re
+from urllib.parse import quote
 
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.middleware.cors import CORSMiddleware
-from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
-from starlette.routing import Route
 from mcp.server.mcpserver import MCPServer
+from starlette.requests import Request
+from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
-from ebook_mcp import annas_archive, oceanofpdf
-from ebook_mcp.config import API_KEY, PUBLIC_URL
-from ebook_mcp.models import EbookResult
-from ebook_mcp.search import search_all
+from ebook_mcp import config as configuration
+from ebook_mcp.links import Signer
+from ebook_mcp.sources import Book, SourceError, build_sources
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("ebook-mcp")
-
-DESCRIPTION_LIMIT = 600
-
-# source name -> (our URL prefix, real site). Opening <PUBLIC_URL><prefix>/<path> redirects to <site>/<path>.
-REDIRECTS = {
-    annas_archive.SOURCE_NAME: ("/aa", annas_archive.SOURCE_URL),
-    oceanofpdf.SOURCE_NAME: ("/op", oceanofpdf.SOURCE_URL),
-}
+DESCRIPTION_LIMIT = 300
 
 
-def detail_link(result: EbookResult) -> str:
-    """Our own link for a book; opening it redirects to the real detail page."""
-    return f"{PUBLIC_URL}{REDIRECTS[result.source][0]}{result.path}"
+class ApiKey:
+    """Require X-API-Key (or a Bearer token) on /mcp."""
+
+    def __init__(self, app, key: str):
+        self.app, self.key = app, key.encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].startswith("/mcp"):
+            headers = dict(scope["headers"])
+            sent = headers.get(b"x-api-key") or headers.get(b"authorization", b"").removeprefix(b"Bearer ")
+            if not hmac.compare_digest(sent, self.key):
+                await JSONResponse({"detail": "invalid or missing API key"}, 401)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
-def format_result(index: int, r: EbookResult) -> str:
-    lines = [f"{index}. **{r.title}**", f"   - Link: {detail_link(r)}"]
-    fields = [
-        ("Author", r.author),
-        ("Publisher", r.publisher),
-        ("Year", r.year),
-        ("Language", r.language),
-        ("Format", r.file_type.upper()),
-        ("Size", r.size),
-        ("Type", r.content_type),
-        ("Genre", r.genre),
-        ("Date added", r.date_added),
-        ("Sources", r.sources),
-        ("Downloads", f"{r.downloads:,}" if r.downloads else ""),
-        ("Filename", r.filename),
-        ("MD5", r.md5),
-    ]
-    lines += [f"   - {label}: {value}" for label, value in fields if value]
-    if r.description:
-        text = " ".join(r.description.split())
-        if len(text) > DESCRIPTION_LIMIT:
-            text = text[:DESCRIPTION_LIMIT].rstrip() + "…"
-        lines.append(f"   - Description: {text}")
-    return "\n".join(lines)
+def create_server(config: configuration.Config) -> MCPServer:
+    sources = build_sources(config)
+    signer = Signer(config.data_dir)
+    names = ", ".join(sources) or "none configured"
+    mcp = MCPServer(name="ebook-mcp", instructions=f"Search ebooks and get download links. Sources: {names}")
+
+    def link(source: str, ref: str, book: Book, fmt: str) -> str:
+        slug = re.sub(r"[^\w]+", "-", book.title).strip("-")[:60] or "book"
+        return f"{config.public_url}/download/{signer.sign(source, ref)}/{quote(slug)}.{quote(fmt or 'bin')}"
+
+    def describe(number: int, book: Book) -> str:
+        facts = [book.authors, book.year, book.language, book.publisher, book.size]
+        lines = [f"{number}. **{book.title}** [{book.source}]", "   " + " · ".join(f for f in facts if f)]
+        lines += [f"   - {(f.format or 'file').upper()}: {link(book.source, f.ref, book, f.format)}" for f in book.files]
+        if book.description:
+            text = book.description
+            lines.append("   - " + (text[:DESCRIPTION_LIMIT].rstrip() + "…" if len(text) > DESCRIPTION_LIMIT else text))
+        return "\n".join(line for line in lines if line.strip())
+
+    @mcp.tool()
+    async def search_books(query: str, page: int = 1, source: str = "", file_format: str = "") -> str:
+        """Search ebooks and get direct download links.
+
+        Args:
+            query: Title, author, ISBN or keyword
+            page: Result page (default 1)
+            source: Search only this source; empty searches all of them
+            file_format: Only this format, e.g. "epub" or "pdf"
+
+        Download a book by fetching its link with a plain HTTP GET. Fetching can use up a
+        source's daily download quota, so only fetch the books the user actually wants.
+        """
+        query, source, file_format = query.strip(), source.strip(), file_format.strip().lower().lstrip(".")
+        if not query:
+            return "Error: query is required"
+        if not sources:
+            return "Error: no source is configured; set OPDS_SOURCES or ZLIB_EMAIL/ZLIB_PASSWORD"
+        if source and source not in sources:
+            return f"Error: unknown source '{source}'. Available: {names}"
+        page = max(page, 1)
+        chosen = [sources[source]] if source else list(sources.values())
+        outcomes = await asyncio.gather(
+            *(s.search(query, page, file_format) for s in chosen), return_exceptions=True
+        )
+
+        books: list[Book] = []
+        notes: list[str] = []
+        has_next = False
+        for src, outcome in zip(chosen, outcomes):
+            if isinstance(outcome, BaseException):
+                logger.error("search on %s failed", src.name, exc_info=outcome)
+                reason = str(outcome) if isinstance(outcome, SourceError) else type(outcome).__name__
+                notes.append(f"> {src.name} failed: {reason}")
+            else:
+                books += outcome.books
+                has_next = has_next or outcome.has_next
+
+        if not books:
+            return "\n".join([f"No results for '{query}' (page {page}).", *notes])
+        lines = [f'**Search**: "{query}" — page {page}, {len(books)} results', *notes, ""]
+        lines += [describe(i, b) + "\n" for i, b in enumerate(books, 1)]
+        if has_next:
+            lines.append(f"> More results: call again with page={page + 1}.")
+        return "\n".join(lines)
+
+    @mcp.custom_route("/health", methods=["GET"])
+    async def health(request: Request) -> Response:
+        return JSONResponse({"status": "ok", "sources": list(sources)})
+
+    @mcp.custom_route("/download/{token}/{filename}", methods=["GET"])
+    async def download(request: Request) -> Response:
+        target = signer.verify(request.path_params["token"])
+        if not target or target[0] not in sources:
+            return PlainTextResponse("unknown download link", 404)
+        if request.method == "HEAD":  # don't spend quota on a probe
+            return Response()
+        try:
+            file = await sources[target[0]].download(target[1])
+        except SourceError as e:
+            return PlainTextResponse(str(e), 502)
+        return StreamingResponse(
+            file.chunks,
+            media_type=file.media_type,
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(file.filename)}"},
+        )
+
+    return mcp
 
 
-mcp = MCPServer(name="ebook-mcp", instructions="Search ebooks from your personal vault")
+def create_app(config: configuration.Config):
+    app = create_server(config).streamable_http_app(stateless_http=True, host=config.host)
+    return ApiKey(app, config.api_key) if config.api_key else app
 
 
-@mcp.tool(name="search_ebooks")
-async def search(query: str, page: int = 1) -> str:
-    """Search ebooks by title, author, ISBN or keyword, across all sources at once.
+def main() -> None:
+    import uvicorn
 
-    Args:
-        query: Search query (title, author, ISBN or keyword)
-        page: Page number (default: 1). Page N holds page N of every source, so a page can
-            hold well over 50 books; the total page count is that of the largest source.
-
-    Returns a list of books. Each book has: title, a link to its detail page, and whatever
-    of author, publisher, year, language, format, size, type, genre, date added, sources,
-    download count, filename, MD5 and description is known.
-    """
-    if not query.strip():
-        return "Error: query is required"
-    try:
-        sr = await search_all(query.strip(), max(page, 1))
-    except Exception as e:
-        logger.exception("Search failed")
-        return f"Search failed: {e}"
-
-    if not sr.results:
-        return f"No results found for '{query}'."
-
-    lines = [f'**Search**: "{query}" — page {sr.current_page} of {sr.total_pages}, {len(sr.results)} results', ""]
-    lines += [f"> Note: {w}" for w in dict.fromkeys(sr.warnings)]
-    lines += [format_result(i, r) + "\n" for i, r in enumerate(sr.results, 1)]
-    if sr.has_next:
-        lines.append(f"> More results: call again with page={sr.current_page + 1}.")
-    return "\n".join(lines)
-
-
-app = mcp.streamable_http_app(
-    streamable_http_path="/mcp",
-    stateless_http=True,
-    host="0.0.0.0",
-    json_response=False,
-)
-
-
-class ApiKeyMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        if request.url.path.startswith("/mcp"):
-            key = request.headers.get("X-API-Key") or request.headers.get("Authorization", "").removeprefix("Bearer ")
-            if key != API_KEY:
-                return JSONResponse({"detail": "Invalid or missing API key"}, status_code=401)
-        return await call_next(request)
-
-
-app.add_middleware(ApiKeyMiddleware)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
-
-async def health(request: Request) -> JSONResponse:
-    return JSONResponse({"status": "ok"})
-
-
-def make_redirect(site: str):
-    async def redirect_to_source(request: Request):
-        path = request.path_params.get("path", "")
-        if not path:
-            return HTMLResponse("<h1>Missing path</h1>", status_code=400)
-        return RedirectResponse(url=f"{site}/{path}", status_code=302)
-
-    return redirect_to_source
-
-
-app.routes.insert(0, Route("/health", health, methods=["GET"]))
-for i, (prefix, site) in enumerate(REDIRECTS.values(), start=1):
-    app.routes.insert(i, Route(prefix + "/{path:path}", make_redirect(site), methods=["GET"]))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    # httpx logs full URLs, which would put search queries in the log.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    config = configuration.load()
+    uvicorn.run(create_app(config), host=config.host, port=config.port)
 
 
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("ebook_mcp.server:app", host="0.0.0.0", port=8000, reload=True)
+    main()

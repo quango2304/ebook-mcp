@@ -1,9 +1,6 @@
-__pycache__
-*.pyc
 .env
-.git
-.gitignore
 .venv
-venv
-.DS_Store
-README.md
+bin
+data
+.git
+__pycache__

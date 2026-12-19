@@ -3,17 +3,15 @@ services:
     build: .
     container_name: ebook-mcp
     env_file: .env
+    environment:
+      MCP_HOST: 0.0.0.0      # inside the container only
+      MCP_PORT: "8001"
+      DATA_DIR: /app/data
     ports:
-      - "${PORT:-8001}:8000"
-    shm_size: "1gb"
-    depends_on:
-      - flaresolverr
+      - "127.0.0.1:8001:8001"  # reachable from this machine only
+    volumes:
+      - data:/app/data
     restart: unless-stopped
 
-  # Solves the Cloudflare challenge in front of oceanofpdf.com (reached at http://flaresolverr:8191/v1)
-  flaresolverr:
-    image: ghcr.io/flaresolverr/flaresolverr:latest
-    container_name: flaresolverr
-    environment:
-      - LOG_LEVEL=info
-    restart: unless-stopped
+volumes:
+  data:
